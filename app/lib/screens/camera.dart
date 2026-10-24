@@ -30,7 +30,8 @@ class Capture {
 
 /// how long a video can be: the server's call (Limits, from /me)
 Duration get _maxVideo => Duration(seconds: Limits.current.videoSeconds);
-const _hold = Duration(milliseconds: 220);
+// hold the shutter this long for video (same as HOLD_MS in frontend/src/screens/Camera.tsx)
+const _hold = Duration(milliseconds: 200);
 
 /// The camera page: a rounded viewfinder filling the screen above the shutter bar (the sensor
 /// frame, cropped to that shape),
@@ -56,6 +57,9 @@ class _CameraState extends State<Camera> with WidgetsBindingObserver, SingleTick
   bool front = Store.pref('facing', 'environment') == 'user';
   bool denied = false;
   bool recording = false;
+
+  /// held long enough for video: the shutter turns red right away, before the recorder is running
+  bool armed = false;
   bool flash = false;
   bool holding = false;
   Timer? holdTimer, stopTimer;
@@ -181,6 +185,7 @@ class _CameraState extends State<Camera> with WidgetsBindingObserver, SingleTick
     gen++;
     holding = false;
     holdTimer?.cancel();
+    armed = false;
     if (recording) endRecording(discard: true);
     final c = cam;
     cam = null;
@@ -215,6 +220,7 @@ class _CameraState extends State<Camera> with WidgetsBindingObserver, SingleTick
     try {
       await c.startVideoRecording();
     } catch (_) {
+      if (mounted) setState(() => armed = false);
       return;
     }
     // let go while the recorder was starting: stop straight away
@@ -222,7 +228,6 @@ class _CameraState extends State<Camera> with WidgetsBindingObserver, SingleTick
     setState(() => recording = true);
     ring.duration = _maxVideo;
     ring.forward(from: 0);
-    buzz(15);
     stopTimer = Timer(_maxVideo, endRecording);
   }
 
@@ -230,7 +235,7 @@ class _CameraState extends State<Camera> with WidgetsBindingObserver, SingleTick
     stopTimer?.cancel();
     ring.stop();
     final c = cam;
-    if (mounted) setState(() => recording = false);
+    if (mounted) setState(() => recording = armed = false);
     if (c == null || !c.value.isRecordingVideo) return;
     try {
       final f = await c.stopVideoRecording();
@@ -243,6 +248,8 @@ class _CameraState extends State<Camera> with WidgetsBindingObserver, SingleTick
     holdTimer?.cancel();
     holdTimer = Timer(_hold, () {
       holdTimer = null;
+      setState(() => armed = true);
+      buzz(15);
       startRecording();
     });
   }
@@ -435,6 +442,14 @@ class _CameraState extends State<Camera> with WidgetsBindingObserver, SingleTick
           IgnorePointer(
             child: AnimatedOpacity(opacity: flash ? .8 : 0, duration: const Duration(milliseconds: 100), child: const ColoredBox(color: Colors.white)),
           ),
+          // recording: a red pill with the time, from the moment the recorder really runs
+          if (recording)
+            Positioned(
+              left: 0,
+              right: 0,
+              top: pad.top + 26,
+              child: Center(child: _RecTime(ring)),
+            ),
           // top bar
           Positioned(
             left: 0,
@@ -483,7 +498,7 @@ class _CameraState extends State<Camera> with WidgetsBindingObserver, SingleTick
                       ),
                     ),
                 ]),
-                _Shutter(recording: recording, ring: ring, onDown: shutterDown, onUp: shutterUp),
+                _Shutter(armed: armed, recording: recording, ring: ring, onDown: shutterDown, onUp: shutterUp),
                 RoundButton(icon: Icons.group_rounded, size: 64, onTap: widget.onFriends),
               ]),
             ),
@@ -516,8 +531,8 @@ Rect _cover(Size media, Rect box) {
 }
 
 class _Shutter extends StatelessWidget {
-  const _Shutter({required this.recording, required this.ring, required this.onDown, required this.onUp});
-  final bool recording;
+  const _Shutter({required this.armed, required this.recording, required this.ring, required this.onDown, required this.onUp});
+  final bool armed, recording;
   final AnimationController ring;
   final VoidCallback onDown, onUp;
   @override
@@ -529,8 +544,8 @@ class _Shutter extends StatelessWidget {
         child: GestureDetector(
           onHorizontalDragStart: (_) {},
           child: AnimatedScale(
-            scale: recording ? 1.25 : 1,
-            duration: const Duration(milliseconds: 300),
+            scale: armed ? 1.25 : 1,
+            duration: const Duration(milliseconds: 150),
             curve: Curves.easeOutBack,
             child: SizedBox(
               width: 100,
@@ -538,13 +553,13 @@ class _Shutter extends StatelessWidget {
               child: AnimatedBuilder(
                 animation: ring,
                 builder: (_, _) => CustomPaint(
-                  painter: _ShutterPaint(recording ? ring.value : null, accent.value),
+                  painter: _ShutterPaint(recording ? ring.value : null, accent.value, armed),
                   child: Center(
                     child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 300),
-                      width: recording ? 32 : 0,
-                      height: recording ? 32 : 0,
-                      decoration: const BoxDecoration(color: red, shape: BoxShape.circle),
+                      duration: const Duration(milliseconds: 150),
+                      width: armed ? 36 : 0,
+                      height: armed ? 36 : 0,
+                      decoration: BoxDecoration(color: red, borderRadius: BorderRadius.circular(10)),
                     ),
                   ),
                 ),
@@ -556,14 +571,15 @@ class _Shutter extends StatelessWidget {
 }
 
 class _ShutterPaint extends CustomPainter {
-  _ShutterPaint(this.progress, this.accent);
+  _ShutterPaint(this.progress, this.accent, this.armed);
   final double? progress;
   final Color accent;
+  final bool armed;
   @override
   void paint(Canvas canvas, Size size) {
     final c = size.center(Offset.zero);
     final r = size.width / 2 - 6;
-    canvas.drawCircle(c, r - 6, Paint()..color = Colors.white.withValues(alpha: .15));
+    canvas.drawCircle(c, r - 6, Paint()..color = armed ? red.withValues(alpha: .25) : Colors.white.withValues(alpha: .15));
     canvas.drawCircle(c, r, Paint()
       ..color = Colors.white
       ..style = PaintingStyle.stroke
@@ -578,5 +594,27 @@ class _ShutterPaint extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(_ShutterPaint old) => old.progress != progress || old.accent != accent;
+  bool shouldRepaint(_ShutterPaint old) => old.progress != progress || old.accent != accent || old.armed != armed;
+}
+
+/// "● 0:03": how long the video is so far, read off the shutter's ring.
+class _RecTime extends StatelessWidget {
+  const _RecTime(this.ring);
+  final AnimationController ring;
+  @override
+  Widget build(BuildContext context) => AnimatedBuilder(
+        animation: ring,
+        builder: (_, _) {
+          final s = (ring.value * _maxVideo.inSeconds).floor();
+          return Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            decoration: BoxDecoration(color: red, borderRadius: BorderRadius.circular(99), boxShadow: const [BoxShadow(color: Colors.black38, blurRadius: 10)]),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Container(width: 10, height: 10, decoration: const BoxDecoration(color: Colors.white, shape: BoxShape.circle)),
+              const SizedBox(width: 8),
+              Text('${s ~/ 60}:${(s % 60).toString().padLeft(2, '0')}', style: font(16, weight: FontWeight.w900, color: Colors.white, height: 1).copyWith(fontFeatures: const [FontFeature.tabularFigures()])),
+            ]),
+          );
+        },
+      );
 }

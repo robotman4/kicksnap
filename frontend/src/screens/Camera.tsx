@@ -71,7 +71,8 @@ function useWindowSize() {
 // Every iPhone browser is WebKit; Chrome on iOS says CriOS, not Chrome/.
 const IS_WEBKIT = /AppleWebKit/.test(navigator.userAgent) && !/Chrome\/|Android/.test(navigator.userAgent);
 
-const HOLD_MS = 220;
+// hold the shutter this long for video (same as _hold in app/lib/screens/camera.dart)
+const HOLD_MS = 200;
 
 function pickMime() {
   const options = ["video/mp4", "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"];
@@ -105,6 +106,10 @@ export function Camera({
   const [facing, setFacing] = useState<"user" | "environment">(() => pref.get("facing", "environment") as never);
   const [denied, setDenied] = useState(false);
   const [recording, setRecording] = useState(false);
+  // held long enough for video: the shutter turns red right away, before the recorder is running
+  const [armed, setArmed] = useState(false);
+  // kept after the first video while the camera is open, so the next one starts at once
+  const mic = useRef<MediaStream | null>(null);
   const [flash, setFlash] = useState(false);
   const mirrored = facing === "user";
   // The viewfinder fills the screen above the shutter bar; photos are cropped to its shape, so
@@ -265,28 +270,29 @@ export function Camera({
     if (!stream.current) return;
     const tracks = [...stream.current.getVideoTracks()];
     // Mic is only requested the first time someone actually records.
-    const mic = await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => null);
+    if (!mic.current?.getAudioTracks().some((t) => t.readyState === "live")) {
+      mic.current = await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => null);
+    }
     // let go (or left the camera) while the mic was being set up: don't start
-    if (!holding.current || !stream.current) return mic?.getTracks().forEach((t) => t.stop());
-    mic?.getAudioTracks().forEach((t) => tracks.push(t));
+    if (!holding.current || !stream.current) return setArmed(false);
+    mic.current?.getAudioTracks().forEach((t) => tracks.push(t));
     const mime = pickMime();
     const rec = new MediaRecorder(new MediaStream(tracks), { ...(mime ? { mimeType: mime } : {}), videoBitsPerSecond: limits.video_kbps * 1000 });
     const chunks: Blob[] = [];
     rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
     rec.onstop = () => {
-      mic?.getTracks().forEach((t) => t.stop());
       // the recorder can also stop on its own (iOS ends it when the camera track ends),
       // so the button always resets here, not only when the finger lifts
       if (recorder.current === rec) recorder.current = null;
       clearTimeout(stopTimer.current);
       setRecording(false);
+      setArmed(false);
       const blob = new Blob(chunks, { type: rec.mimeType || "video/webm" });
       if (blob.size) onCapture({ blob, kind: "video", url: URL.createObjectURL(blob) });
     };
     rec.start();
     recorder.current = rec;
     setRecording(true);
-    buzz(15);
     // the server sets how long (and how big: bitrate x length), see limits in lib/api
     stopTimer.current = window.setTimeout(endRecording, limits.video_seconds * 1000);
   };
@@ -296,6 +302,7 @@ export function Camera({
     if (recorder.current?.state === "recording") recorder.current.stop();
     recorder.current = null;
     setRecording(false);
+    setArmed(false);
   };
 
   // Leaving the camera (preview, chats, app in background) drops any half-made recording state.
@@ -305,7 +312,10 @@ export function Camera({
     clearTimeout(holdTimer.current);
     holdTimer.current = undefined;
     endRecording();
+    mic.current?.getTracks().forEach((t) => t.stop());
+    mic.current = null;
   }, [active]);
+  useEffect(() => () => mic.current?.getTracks().forEach((t) => t.stop()), []);
 
   const shutterDown = (e: React.PointerEvent) => {
     e.stopPropagation();
@@ -314,6 +324,8 @@ export function Camera({
     clearTimeout(holdTimer.current);
     holdTimer.current = window.setTimeout(() => {
       holdTimer.current = undefined;
+      setArmed(true);
+      buzz(15);
       startRecording();
     }, HOLD_MS);
   };
@@ -394,6 +406,13 @@ export function Camera({
 
       <div className={`pointer-events-none absolute inset-0 bg-white transition-opacity duration-100 ${flash ? "opacity-80" : "opacity-0"}`} />
 
+      {/* recording: a red pill with the time, from the moment the recorder really runs */}
+      {recording && (
+        <div className="pointer-events-none absolute inset-x-0 z-10 flex justify-center" style={{ top: "calc(max(env(safe-area-inset-top), 14px) + 12px)" }}>
+          <RecTime max={limits.video_seconds} />
+        </div>
+      )}
+
       {/* top bar */}
       <div className="absolute inset-x-0 top-0 flex items-start justify-between bg-gradient-to-b from-black/40 to-transparent px-4 pb-10 pt-[max(env(safe-area-inset-top),14px)]">
         <button onClick={onSettings} className="transition active:scale-90" aria-label="you">
@@ -432,12 +451,12 @@ export function Camera({
           onPointerUp={shutterUp}
           onPointerCancel={shutterUp}
           onContextMenu={(e) => e.preventDefault()}
-          className={`relative grid h-[100px] w-[100px] touch-none select-none place-items-center rounded-full transition-transform duration-300 ease-spring ${
-            recording ? "scale-125" : "active:scale-90"
+          className={`relative grid h-[100px] w-[100px] touch-none select-none place-items-center rounded-full transition-transform duration-150 ease-spring ${
+            armed ? "scale-125" : "active:scale-90"
           }`}
         >
           <svg className="absolute inset-0 -rotate-90" viewBox="0 0 88 88">
-            <circle cx="44" cy="44" r="34" className="fill-white/15" />
+            <circle cx="44" cy="44" r="34" className={`transition-colors duration-150 ${armed ? "fill-[#FF3D5A]/25" : "fill-white/15"}`} />
             <circle cx="44" cy="44" r="40" fill="none" stroke="white" strokeWidth="6" />
             {recording && (
               <circle
@@ -453,7 +472,7 @@ export function Camera({
               />
             )}
           </svg>
-          <span className={`rounded-full transition-all duration-300 ${recording ? "h-8 w-8 bg-[#FF3D5A]" : "h-0 w-0"}`} />
+          <span className={`rounded-[10px] bg-[#FF3D5A] transition-all duration-150 ${armed ? "h-9 w-9" : "h-0 w-0"}`} />
         </button>
 
         <IconButton label="friends" onClick={onFriends} big>
@@ -475,5 +494,22 @@ function IconButton({ children, label, onClick, big }: { children: React.ReactNo
     >
       {children}
     </button>
+  );
+}
+
+/** "● 0:03": how long the video is so far, ticking from when it started. */
+function RecTime({ max }: { max: number }) {
+  const [t0] = useState(Date.now);
+  const [now, setNow] = useState(t0);
+  useEffect(() => {
+    const i = window.setInterval(() => setNow(Date.now()), 200);
+    return () => clearInterval(i);
+  }, []);
+  const s = Math.min(max, Math.floor((now - t0) / 1000));
+  return (
+    <span className="flex items-center gap-2 rounded-full bg-[#FF3D5A] px-3.5 py-1.5 text-base font-black tabular-nums text-white shadow-lg">
+      <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-white" />
+      {Math.floor(s / 60)}:{String(s % 60).padStart(2, "0")}
+    </span>
   );
 }
