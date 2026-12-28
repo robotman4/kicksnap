@@ -140,16 +140,16 @@ export function Camera({
     const mine = gen.current;
     try {
       const want = { facingMode: facing, ...STREAM };
-      const cameraOnly = () => navigator.mediaDevices.getUserMedia({ video: want, audio: false });
-      const askMic = !micAsked;
-      micAsked = true;
-      // no mic, or not allowed: the camera still works, videos are just silent
-      const s = await (askMic ? navigator.mediaDevices.getUserMedia({ video: want, audio: true }).catch(cameraOnly) : cameraOnly());
-      // only the permission was needed: the mic stays off until someone records
-      s.getAudioTracks().forEach((t) => {
-        t.stop();
-        s.removeTrack(t);
-      });
+      if (!micAsked) {
+        micAsked = true;
+        // Only for the permission. iOS blanks the picture when the mic of the same stream is turned
+        // off, so drop it all and open the camera on its own below.
+        // No mic, or not allowed: the camera still works, videos are just silent.
+        const ask = await navigator.mediaDevices.getUserMedia({ video: want, audio: true }).catch(() => null);
+        ask?.getTracks().forEach((t) => t.stop());
+        if (mine !== gen.current) return;
+      }
+      const s = await navigator.mediaDevices.getUserMedia({ video: want, audio: false });
       // stopped or restarted while iOS was asking for the camera: drop this one
       if (mine !== gen.current) return s.getTracks().forEach((t) => t.stop());
       stream.current = s;
