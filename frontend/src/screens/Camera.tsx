@@ -74,6 +74,9 @@ const IS_WEBKIT = /AppleWebKit/.test(navigator.userAgent) && !/Chrome\/|Android/
 // hold the shutter this long for video (same as _hold in app/lib/screens/camera.dart)
 const HOLD_MS = 200;
 
+// ask for the mic together with the camera, once per launch, so holding the shutter never prompts
+let micAsked = false;
+
 function pickMime() {
   const options = ["video/mp4", "video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"];
   return options.find((m) => typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(m)) ?? "";
@@ -136,7 +139,17 @@ export function Camera({
     stop();
     const mine = gen.current;
     try {
-      const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, ...STREAM }, audio: false });
+      const want = { facingMode: facing, ...STREAM };
+      const cameraOnly = () => navigator.mediaDevices.getUserMedia({ video: want, audio: false });
+      const askMic = !micAsked;
+      micAsked = true;
+      // no mic, or not allowed: the camera still works, videos are just silent
+      const s = await (askMic ? navigator.mediaDevices.getUserMedia({ video: want, audio: true }).catch(cameraOnly) : cameraOnly());
+      // only the permission was needed: the mic stays off until someone records
+      s.getAudioTracks().forEach((t) => {
+        t.stop();
+        s.removeTrack(t);
+      });
       // stopped or restarted while iOS was asking for the camera: drop this one
       if (mine !== gen.current) return s.getTracks().forEach((t) => t.stop());
       stream.current = s;
@@ -268,7 +281,7 @@ export function Camera({
 
   const startRecording = async () => {
     if (!stream.current) return;
-    // Mic is only requested the first time someone actually records.
+    // The mic is only on from the first video (permission was asked with the camera, see start).
     if (!mic.current?.getAudioTracks().some((t) => t.readyState === "live")) {
       mic.current = await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => null);
     }
