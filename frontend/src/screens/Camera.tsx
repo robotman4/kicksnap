@@ -268,14 +268,17 @@ export function Camera({
 
   const startRecording = async () => {
     if (!stream.current) return;
-    const tracks = [...stream.current.getVideoTracks()];
     // Mic is only requested the first time someone actually records.
     if (!mic.current?.getAudioTracks().some((t) => t.readyState === "live")) {
       mic.current = await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => null);
     }
+    // turning the mic on can make iOS end the camera track: get a live one before recording
+    const live = () => stream.current?.getVideoTracks().some((t) => t.readyState === "live");
+    if (holding.current && !live()) await start();
     // let go (or left the camera) while the mic was being set up: don't start
     if (!holding.current || !stream.current) return setArmed(false);
-    mic.current?.getAudioTracks().forEach((t) => tracks.push(t));
+    // read the tracks only now: the stream from before the mic may have been replaced
+    const tracks = [...stream.current.getVideoTracks(), ...(mic.current?.getAudioTracks() ?? [])];
     const mime = pickMime();
     const rec = new MediaRecorder(new MediaStream(tracks), { ...(mime ? { mimeType: mime } : {}), videoBitsPerSecond: limits.video_kbps * 1000 });
     const chunks: Blob[] = [];
